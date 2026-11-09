@@ -27,7 +27,7 @@ Portable video: tracking, detection, capture, encode, screen/window recording an
 
 The `video record` command loop and the xblox video blocks. They fill `VideoTransformConfig` and call the pump, the file encoder, and the session recorder. Speech stays on the host and is reached through `set_caption_transcribe`.
 
-`video_host.cpp` installs paths, logging, the shortcut parser, and the camera-name hook. With `PM_VIDEO_HOST_SINGLETONS` and `PM_AUDIO_HOST_SINGLETONS`, `hooks.cpp`, `captions.cpp`, and `mixed_capture.cpp` are compiled into `pm-media` only. `tanit.exe` and `tanit-cli.exe` still link `pm-video-lib` for the engines, and they call that one hook table.
+`video_host.cpp` installs paths, logging, the shortcut parser, and the camera-name hook. A host build compiles `hooks.cpp`, `captions.cpp`, and `mixed_capture.cpp` into `pm-media` only. `tanit.exe` and `tanit-cli.exe` still link `pm-video-lib` for the engines, and they call that one hook table.
 
 A standalone build reports WebRTC `compiled: false`. The host turns the scaffold on by compiling the library with `PM_VIDEO_HAS_WEBRTC=1` (and `PM_VIDEO_HAS_LIBDATACHANNEL=1` when that backend is linked).
 
@@ -110,8 +110,6 @@ pm-video queue --cap 2 --count 3 --policy oldest
 
 ```cmake
 set(PM_VIDEO_RECORD_ENGINES ON)   # screen, encoder, session recorder
-set(PM_VIDEO_HOST_SINGLETONS ON)  # hooks.cpp and captions.cpp compiled by the host
-set(PM_AUDIO_HOST_SINGLETONS ON)  # mixed_capture.cpp compiled by the host
 if(NOT TARGET pm-audio-lib)
   add_subdirectory(packages/audio.cpp ${CMAKE_BINARY_DIR}/pm-audio-lib EXCLUDE_FROM_ALL)
 endif()
@@ -125,11 +123,11 @@ target_sources(your_shared_image PRIVATE
 target_link_libraries(your_target PUBLIC pm-video-lib)
 ```
 
-Link `pm-video-lib`, not the `pm-video` executable. Public headers live under `include/pm/video/`. A standalone package build leaves the singleton options off, so `hooks.cpp` stays inside `pm-video-lib` and `npm test` does not compile the record engines. When the host enables WebRTC, set `PM_VIDEO_HAS_WEBRTC` on `pm-video-lib` before the capability JSON is compiled.
+Link `pm-video-lib`, not the `pm-video` executable. Public headers live under `include/pm/video/`. A standalone package build keeps `hooks.cpp` inside `pm-video-lib`. `npm test` does not compile the record engines. When the host enables WebRTC, set `PM_VIDEO_HAS_WEBRTC` on `pm-video-lib` before the capability JSON is compiled. Add `audio.cpp` before `video.cpp` so `pm::audio` exists.
 
 Host call sites keep their current includes (`video/pause_reason.hpp`, `video/detect/commons.hpp`, `core/video.hpp`). Those headers forward into this package. `core/video.hpp` forwards `VideoInput` and device enumeration to `pm/video/capture.hpp`.
 
-`PM_VIDEO_LINK_COMMONS` defaults off. Path and ASCII helpers live in `pm/video/text.hpp`, so a checkout of this package builds without `packages/commons.cpp`. The Tanit image forces the commons link on before `add_subdirectory` because the rest of the host uses that library.
+Path and ASCII helpers live in `pm/video/text.hpp`, so a checkout of this package builds without commons. When `pm::commons` or `pm::audio` is already in the build, or the installed packages are on `CMAKE_PREFIX_PATH`, this library links them. Public headers include `pm/audio` only when audio was linked (`PM_HAS_AUDIO_IO`).
 
 ## Modules
 

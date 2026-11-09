@@ -22,8 +22,14 @@ set(PM_VIDEO_TANIT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH
 set(PM_VIDEO_DIST_DIR "${CMAKE_CURRENT_BINARY_DIR}" CACHE PATH
   "Directory for tanit_vcam_source and pm-video-nvenc")
 option(PM_VIDEO_RECORD_ENGINES "Screen capture, file encoder, and session recorder" OFF)
-option(PM_VIDEO_HOST_SINGLETONS "Host compiles hooks.cpp and captions.cpp once" OFF)
-option(PM_VIDEO_LINK_COMMONS "Link sibling packages/commons.cpp." OFF)
+
+if(NOT TARGET pm::audio)
+  if(TARGET pm-audio-lib)
+    add_library(pm::audio ALIAS pm-audio-lib)
+  else()
+    find_package(pm-audio CONFIG QUIET)
+  endif()
+endif()
 
 set(PM_VIDEO_SOURCES
   src/dynlib.cpp
@@ -35,8 +41,12 @@ set(PM_VIDEO_SOURCES
   src/streaming/session.cpp
   src/detect/commons.cpp)
 
-if(NOT PM_VIDEO_HOST_SINGLETONS)
+# hooks.cpp and captions.cpp are the process tables. The host compiles them once.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   list(APPEND PM_VIDEO_SOURCES src/hooks.cpp)
+  if(TARGET pm::audio)
+    list(APPEND PM_VIDEO_SOURCES src/captions.cpp)
+  endif()
 endif()
 
 if(WIN32)
@@ -86,11 +96,8 @@ if(EXISTS "${_pm_video_onnx}")
     src/detect/serialize.cpp)
 endif()
 
-if(TARGET pm-audio-lib AND NOT PM_VIDEO_HOST_SINGLETONS)
-  list(APPEND PM_VIDEO_SOURCES src/captions.cpp)
-endif()
-
 add_library(pm-video-lib STATIC ${PM_VIDEO_SOURCES})
+add_library(pm::video ALIAS pm-video-lib)
 target_include_directories(pm-video-lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(pm-video-lib PUBLIC cxx_std_20)
 target_compile_definitions(pm-video-lib PRIVATE FEATURE_VIDEO=1)
@@ -108,14 +115,19 @@ if(PM_VIDEO_ASAN)
   endif()
 endif()
 target_link_libraries(pm-video-lib PUBLIC nlohmann_json::nlohmann_json)
-if(PM_VIDEO_LINK_COMMONS)
-  set(_pm_commons_layout "${CMAKE_CURRENT_SOURCE_DIR}/../commons.cpp/cmake/host-layout.cmake")
-  if(NOT EXISTS "${_pm_commons_layout}")
-    message(FATAL_ERROR "PM_VIDEO_LINK_COMMONS is ON but ${_pm_commons_layout} is missing")
+if(NOT TARGET pm::commons)
+  if(TARGET pm-commons-lib)
+    add_library(pm::commons ALIAS pm-commons-lib)
+  else()
+    find_package(pm-commons CONFIG QUIET)
   endif()
-  include("${_pm_commons_layout}")
-  pm_commons_add_sibling("${CMAKE_CURRENT_BINARY_DIR}/pm-commons-lib")
-  target_link_libraries(pm-video-lib PUBLIC pm-commons-lib)
+endif()
+if(TARGET pm::commons)
+  target_link_libraries(pm-video-lib PRIVATE pm::commons)
+endif()
+if(TARGET pm::audio)
+  target_link_libraries(pm-video-lib PUBLIC pm::audio)
+  target_compile_definitions(pm-video-lib PRIVATE PM_HAS_AUDIO_IO=1)
 endif()
 
 if(EXISTS "${_pm_video_onnx}")
