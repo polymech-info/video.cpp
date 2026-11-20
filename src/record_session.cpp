@@ -3,6 +3,7 @@
 
 #include "pm/video/record_session.hpp"
 #include "pm/video/hooks.hpp"
+#include "process/process_helpers.hpp"
 
 
 #include <atomic>
@@ -66,20 +67,6 @@ bool process_alive(uint64_t pid)
     return ok && code == STILL_ACTIVE;
 }
 
-std::wstring quote_arg(const std::wstring& s)
-{
-    std::wstring out;
-    out.reserve(s.size() + 2);
-    out += L'"';
-    for (wchar_t c : s) {
-        if (c == L'"')
-            out += L'\\';
-        out += c;
-    }
-    out += L'"';
-    return out;
-}
-
 std::filesystem::path cli_exe_path()
 {
     const auto hooked = pm::video::cli_path();
@@ -121,8 +108,8 @@ bool spawn_detached_record(const std::filesystem::path& dst, std::string& err)
     std::error_code ec;
     std::filesystem::create_directories(dst.parent_path(), ec);
 
-    std::wstring cmd = quote_arg(exe.wstring()) + L" video record --dst "
-                       + quote_arg(dst.wstring());
+    std::wstring cmd = media::process::quote_process_arg(exe.wstring()) + L" video record --dst "
+                       + media::process::quote_process_arg(dst.wstring());
     std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
     mutable_cmd.push_back(L'\0');
 
