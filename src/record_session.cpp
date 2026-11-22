@@ -3,7 +3,6 @@
 
 #include "pm/video/record_session.hpp"
 #include "pm/video/hooks.hpp"
-#include "process/process_helpers.hpp"
 
 
 #include <atomic>
@@ -19,6 +18,7 @@
 #  endif
 #  include <windows.h>
 #  include <ShlObj.h>
+#  include "process/process_helpers.hpp"
 #else
 #  include <csignal>
 #  include <cerrno>
