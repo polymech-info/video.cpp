@@ -75,6 +75,10 @@ if(WIN32)
       src/window_bounds.cpp
       src/display_affinity.cpp)
   endif()
+elseif(PM_VIDEO_RECORD_ENGINES)
+  list(APPEND PM_VIDEO_SOURCES
+    src/encoder.cpp
+    src/record_session.cpp)
 endif()
 if(UNIX AND NOT APPLE)
   list(APPEND PM_VIDEO_SOURCES src/capture_linux.cpp)
