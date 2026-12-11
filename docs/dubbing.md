@@ -16,9 +16,12 @@ The standalone test host can supply tools directly without Tanit settings.
 ```mermaid
 flowchart TD
     CLI["pm-video / tanit-cli"] --> API
-    Viewer["FileViewer_Mpv.cpp"] --> API
-    Viewer --> MPV["mpv host plugin"]
-    Hosts["Android / future app or worker"] --> API
+    Viewer["Local players: mpv, Android, other apps"] --> API
+    Worker["Headless dubbing worker"] --> API
+    Worker -. publish .-> HLS["HLS packager and private media store"]
+    Browser["Browser or native HLS player"] -. submit URL .-> CMS
+    CMS -. queued pipeline job .-> Worker
+    Browser -. play video .-> HLS
     subgraph Video["packages/video.cpp"]
         API["pm::dubbing job API"] --> Pipeline["Pipeline provider"]
         API --> Remote["Managed and BYOK providers"]
@@ -27,7 +30,7 @@ flowchart TD
     end
     Pipeline --> Audio["packages/audio.cpp: PCM, DME, VAD, ASR, TTS and mixing"]
     Pipeline -. translation .-> LLM["Host adapter / packages/llm.cpp"]
-    Media -. desktop .-> Runner["FFmpeg adapter"]
+    Media -. desktop or worker .-> Runner["FFmpeg adapter"]
     Runner --> Commons["packages/commons.cpp: process and settings APIs"]
     Runner -. argv .-> Tools["ffprobe / ffmpeg executables"]
     Audio -. optional .-> Models["ONNX Runtime / Whisper"]
@@ -110,11 +113,11 @@ sequenceDiagram
     Note over P,C: Retry mux from the saved mix without rerunning synthesis
 ```
 
-### 3. mpv playback: cached track or rolling read-ahead
+### 3. Local playback: cached track or rolling read-ahead
 
 ```mermaid
 sequenceDiagram
-    participant V as Viewer and mpv plugin
+    participant V as Player adapter
     participant S as Read-ahead scheduler
     participant C as Range cache
     participant P as Pipeline
@@ -369,10 +372,11 @@ timeout and cancelled errors. Never overwrite source or prior output.
    settings and contract tests before enabling any remote alternative.
 5. [ ] **Later: read-ahead playback** — validate timed subtitles and a
    pre-dubbed track first, then rolling synthesis and interchangeable VAD/ASR
-   with a simulated player clock before connecting the Windows mpv viewer.
-6. [ ] **Later only** — consider an `apps/` editor after CLI validation. A
-   service worker (e.g. PgBoss) can invoke the same operations with persisted
-   job/attempt IDs, stage events, artifact references and usage records.
+   with a simulated player clock before connecting any viewer.
+6. [ ] **Web playback** — prove a headless worker can publish a growing
+   dubbed video from an authorized URL. Test a browser and a native HLS
+   player before adding platform-specific URL resolvers.
+7. [ ] **Later only** — consider an `apps/` editor after CLI validation.
    Queue, billing and UI dependencies stay outside the media library.
 
 ## Optional source stage: separate dialogue, music and effects (DME)
@@ -618,7 +622,25 @@ Record per-stage attempts, usage and artifact IDs. Coalesce in-flight matches;
 looping and seeking reuse completed work. Reconcile ambiguous paid requests
 before retrying. Evict decoded PCM separately from durable audio and receipts.
 
-### Windows mpv integration
+### Player-independent delivery
+
+Separate **who generates** the dub (`pipeline`, managed provider or BYOK)
+from **how it is delivered**. Select a sink by capability: finished file,
+timed audio for a local player that already has the picture, or synchronized
+video and audio for a network player. mpv is one local adapter. A browser
+does not need the original file, a native plugin or a second audio clock.
+
+`pm::video` produces finalized half-open media ranges on one source timeline.
+Each range carries job, target, revision, start/end timestamps and references
+to the original video, fitted soundtrack and optional captions. A sink accepts
+ordered ranges with backpressure, acknowledges durable progress and finalizes
+at EOF. Keep the sink's publication cursor separate from synthesis checkpoints.
+Only a local player supplies a playback clock and seek generation. A headless
+publisher runs forward from the last committed range, independent of viewers.
+Providers returning only a complete file advertise **no incremental output**;
+offer completion-only playback instead of simulating progress with silence.
+
+### Windows mpv integration (one local adapter)
 
 [`FileViewer_Mpv.cpp`](../../../src/win/ui_next/FileViewer_Mpv.cpp) already
 applies subtitle preferences before load. [`mpv_host`](../../../src/plugins/mpv/host_mpv.hpp)
@@ -658,7 +680,107 @@ not direct libmpv calls from `pm::video`. Keep old plugins usable.
   seconds, ASR minutes, CPU and memory. Reject savings that lose dialogue.
 - [ ] Replay the same source with target subtitles (zero ASR/translation),
   source subtitles (zero ASR) and cached dub (zero generation). Measure startup,
-  underruns, cue drift and duplicate calls before enabling rolling mpv playback.
+  underruns, cue drift and duplicate calls before enabling rolling playback.
+
+## Web service: video URL in, playable dubbed video out
+
+Example: paste a link to an authorized TikTok clip, select Spanish and confirm
+the quote. The response identifies a job. As soon as the first playable prefix
+is ready, open its HLS URL in a normal player **while later dialogue is still
+being generated**. Offer the complete MP4 separately at the end. This is
+progressive processing of a finite source, not rebroadcast of a live feed.
+
+### 5. URL ingestion and progressive publication
+
+```mermaid
+sequenceDiagram
+    participant U as Web or native client
+    participant G as Tanit CMS
+    participant R as Source resolver
+    participant W as Headless pipeline worker
+    participant S as Private HLS origin
+    U->>G: Quote URL, target language and streaming output
+    G->>R: Resolve authorized media, stage and probe
+    alt Unsupported link or unavailable media
+        G-->>U: Request file upload or direct media URL
+    else Verified source
+        R-->>G: Immutable source ID and duration
+        G-->>U: Quote bound to source and plan
+        U->>G: Confirm with idempotency key
+        G-->>U: Accepted job ID and status URL
+        G->>W: Dispatch reserved job via PgBoss
+        W->>S: Publish initialization data and first complete A/V segments
+        W->>G: Report playable prefix and stream ID
+        U->>G: Read job status and request playback access
+        G-->>U: Authorized HLS manifest URL
+        par Produce remaining ranges
+            loop Until source EOF
+                W->>W: Dub ahead, mix and align with source picture
+                W->>S: Commit segments then advance playlist
+                W->>G: Checkpoint published duration and usage
+            end
+            W->>S: Seal playlist and publish optional MP4
+        and Play published ranges
+            loop Until playback ends or viewer leaves
+                U->>S: Refresh playlist and fetch available segments
+                S-->>U: Video with synchronized dubbed audio
+            end
+        end
+    end
+```
+
+### Input and service contract
+
+- **Start with direct HTTPS media or uploads.** A TikTok share page is not
+  a video byte stream. Add a site adapter only where a permitted integration
+  can return downloadable media the caller has rights to use. Embed-only,
+  private, protected or unsupported pages require an authorized upload.
+  Never pass an arbitrary page URL to FFmpeg. Restrict fetches to public
+  destinations, recheck redirects, enforce byte/time limits, redact signed
+  URLs and probe the staged copy. Use those same bytes for quote and render.
+- Extend the existing proposed `/api/jobs/dubbing/quote` and create routes
+  with `provider=pipeline`, `delivery=hls_event` and optional `export=mp4`.
+  Start with one language. CMS owns auth, reservations and job records;
+  PgBoss dispatches a worker running shared C++ without a desktop session.
+  Playback GETs never start inference or generate new charges.
+- Create returns `202` with `job_id` and `status_url`. Status reports
+  `generation_state`, `playback_state` (`buffering`, `playable`, `sealed`,
+  `failed`), `published_until_ms`, `duration_ms` and optional `mp4` artifact.
+  `playable` and `processing` can coexist. Issue playback access through
+  `GET /api/jobs/dubbing/{job_id}/artifacts` after checking ownership.
+  Protect **all** playlists, initialization files and segments with renewable
+  scoped credentials, not just the top-level URL.
+
+### Publishing rules
+
+1. Use an append-only [HLS EVENT playlist](https://www.rfc-editor.org/rfc/rfc8216)
+   with fragmented MP4, H.264 video and AAC dubbed audio initially. Target
+   2–4 s segments, independent of VAD, 10 s TTS batches and 12 s DME windows.
+   Copy compatible video only with suitable keyframe spacing; otherwise
+   transcode once with aligned keyframes. Preserve presentation timestamps,
+   orientation and aspect ratio. The existing [streaming session header](../include/pm/video/streaming/session.hpp)
+   covers WebRTC signaling and encoded video frames, not an HLS A/V packager.
+2. Publish only contiguous, final mixes, including intentional speech gaps.
+   Wait for all overlapping DME contributions and placement decisions. Upload
+   immutable segments before atomically appending their playlist entries.
+   Start playback at the beginning, not the live edge. Tune startup lead to
+   measured throughput; if the worker falls behind, buffer or offer full render.
+   Never insert untranslated speech or rewrite already played segments.
+3. Seek within the published prefix. Seeking beyond it shows “still dubbing”;
+   don't skip unpublished intervals or change another viewer's timeline.
+   Closing a tab detaches that viewer, not the paid job. Explicit cancellation
+   stops new work and records partial availability and actual incurred cost.
+4. On restart reconcile the playlist with stored sequence numbers and range
+   receipts before resuming. Reuse finished speech and mixes. Mark failures
+   explicitly; only seal a complete rendition with `EXT-X-ENDLIST` at EOF.
+   Remux the finalized media for MP4 download without another generation.
+
+**Acceptance:** with a deliberately slow final range, play the first dubbed
+video segment before completion in a browser and a native player. Verify
+sync across cuts, cold start, stalls, reconnect, two simultaneous viewers,
+expired access, cross-account denial, worker crash between segment upload
+and playlist publication, unsupported share links and final MP4 duration.
+Measure time to first playable frame separately from total render time.
 
 ## Managed ElevenLabs provider — later track
 
