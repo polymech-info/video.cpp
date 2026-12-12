@@ -1149,6 +1149,30 @@ ffmpeg -i original.mp4 -i dubbed.flac \
 
 URL sources: user must have **local original** for mux even when ElevenLabs ingested via URL.
 
+## Radar only: highlight clips and optional lip-sync
+
+Two independent, opt-in video operations. Neither blocks the normal dub or
+progressive HLS playback. No implementation or pricing commitment.
+
+- [HeyGen AI Clipping](https://developers.heygen.com/docs/ai-clipping)
+  (`POST /v3/ai-clipping`) selects and reframes highlights from a public
+  HTTPS video or uploaded asset. For shorts, request clean clips
+  (`captions: false`), review the returned MP4s and dub only selected clips.
+  Treat each edit as a new timeline; don't assume original cue offsets survive.
+  A TikTok share page still needs authorized media resolution.
+- [HeyGen Lipsync](https://developers.heygen.com/docs/reference/create-lipsync)
+  (`POST /v3/lipsyncs`) accepts existing video **and our own replacement
+  audio**. Compare `speed` and `precision` on a consenting single speaker.
+  After dialogue placement, supply the aligned target voice track including
+  pauses, disable dynamic duration and verify frame timing before remuxing
+  the returned picture with Tanit's final music/effects/dialogue mix.
+  [Sync Labs](https://sync.so/docs/developer-guides/sync-mode) is a second
+  candidate; test duration mismatch explicitly rather than trimming or looping.
+
+If pursued, quote and track each asynchronous pass separately. Publish the
+lip-synced version as a new rendition per language, never overwrite streamed
+segments. Keep the ordinary dub if faces, cuts or timing fail review.
+
 ## Later CLI: full generation
 
 ```bash
