@@ -329,9 +329,7 @@ struct VideoInput::Impl {
                 LONG   pitch  = 0;
                 if (FAILED(p2D->Lock2D(&pScan0, &pitch))) continue;
 
-                // BGR24: pitch can be negative (bottom-up).
-                int abs_pitch = pitch < 0 ? -pitch : pitch;
-                // Source is RGB32 (BGRX, 4 bytes/pixel, may be bottom-up).
+                // Source is RGB32 (BGRX, 4 bytes/pixel). Lock2D already points at the top row.
                 // Convert to packed BGR24 (3 bytes/pixel, top-down).
                 frame.width        = w;
                 frame.height       = h;
@@ -344,9 +342,7 @@ struct VideoInput::Impl {
 
                 for (int row = 0; row < h; ++row) {
                     // Negative pitch → bottom-up: row 0 is at the highest address.
-                    const BYTE* src_row = (pitch >= 0)
-                        ? (pScan0 + static_cast<ptrdiff_t>(row) * pitch)
-                        : (pScan0 + static_cast<ptrdiff_t>(h - 1 - row) * abs_pitch);
+                    const BYTE* src_row = pScan0 + static_cast<ptrdiff_t>(row) * pitch;
                     uint8_t* dst_row = frame.data.data() + row * frame.stride;
                     for (int x = 0; x < w; ++x) {
                         dst_row[x * 3 + 0] = src_row[x * 4 + 0]; // B
@@ -360,6 +356,10 @@ struct VideoInput::Impl {
                 BYTE*  pData  = nullptr;
                 DWORD  curLen = 0;
                 if (FAILED(pBuffer->Lock(&pData, nullptr, &curLen))) continue;
+                if (!pData || curLen < static_cast<DWORD>(w * h * 4)) {
+                    pBuffer->Unlock();
+                    continue;
+                }
 
                 frame.width        = w;
                 frame.height       = h;
@@ -836,6 +836,71 @@ bool load_frame(const std::string& path, VideoFrame& out, std::string& err) {
     if (FAILED(pConv->CopyPixels(&rc, static_cast<UINT>(out.stride),
                                  static_cast<UINT>(out.data.size()), out.data.data()))) {
         err = "WIC CopyPixels failed: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool load_frame_bytes(const std::uint8_t* data, std::size_t size, VideoFrame& out, std::string& err) {
+    if (!data || size < 4) {
+        err = "image bytes are empty";
+        return false;
+    }
+    auto pWIC = get_wic_factory();
+    if (!pWIC) { err = "WIC factory unavailable"; return false; }
+
+    ComPtr<IWICStream> pStream;
+    if (FAILED(pWIC->CreateStream(&pStream))
+        || FAILED(pStream->InitializeFromMemory(
+            const_cast<BYTE*>(reinterpret_cast<const BYTE*>(data)),
+            static_cast<DWORD>(size)))) {
+        err = "cannot open image bytes";
+        return false;
+    }
+
+    ComPtr<IWICBitmapDecoder> pDecoder;
+    if (FAILED(pWIC->CreateDecoderFromStream(pStream.Get(), nullptr,
+                                            WICDecodeMetadataCacheOnDemand, &pDecoder))) {
+        err = "cannot decode image bytes";
+        return false;
+    }
+
+    ComPtr<IWICBitmapFrameDecode> pFrame;
+    if (FAILED(pDecoder->GetFrame(0, &pFrame))) {
+        err = "no frame in image bytes";
+        return false;
+    }
+
+    UINT w = 0, h = 0;
+    if (FAILED(pFrame->GetSize(&w, &h)) || w == 0 || h == 0) {
+        err = "zero-size image bytes";
+        return false;
+    }
+    if (w > 1920 || h > 1080) {
+        err = "image bytes are too large";
+        return false;
+    }
+
+    ComPtr<IWICFormatConverter> pConv;
+    if (FAILED(pWIC->CreateFormatConverter(&pConv)) ||
+        FAILED(pConv->Initialize(pFrame.Get(), GUID_WICPixelFormat24bppBGR,
+                                 WICBitmapDitherTypeNone, nullptr, 0.0,
+                                 WICBitmapPaletteTypeCustom))) {
+        err = "WIC convert to BGR24 failed";
+        return false;
+    }
+
+    out.width        = static_cast<int>(w);
+    out.height       = static_cast<int>(h);
+    out.stride       = static_cast<int>(w) * 3;
+    out.format       = PixelFormat::BGR24;
+    out.timestamp_ms = 0;
+    out.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+
+    WICRect rc{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
+    if (FAILED(pConv->CopyPixels(&rc, static_cast<UINT>(out.stride),
+                                 static_cast<UINT>(out.data.size()), out.data.data()))) {
+        err = "WIC CopyPixels failed";
         return false;
     }
     return true;

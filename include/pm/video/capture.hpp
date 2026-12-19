@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -147,6 +148,9 @@ bool save_frame(const VideoFrame& frame, const std::string& path,
 // the inverse of save_frame, and the on-disk entry point for the filter blocks.
 // Win32: WIC. Other platforms: not yet implemented (returns false + sets err).
 bool load_frame(const std::string& path, VideoFrame& out, std::string& err);
+
+// Decode JPEG/PNG/BMP bytes into a tightly-packed BGR24 frame. No temp file.
+bool load_frame_bytes(const std::uint8_t* data, std::size_t size, VideoFrame& out, std::string& err);
 
 // Normalise/repack a frame to tightly-packed BGR24 (stride == width*3) — the
 // canonical layout every filter (and a zero-copy cv::Mat wrap) expects.

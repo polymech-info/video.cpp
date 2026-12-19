@@ -98,15 +98,16 @@ static std::string fourcc_label(uint32_t f) {
     return std::string(s);
 }
 
-static void yuyv_to_bgr24(const uint8_t* src, int width, int height, std::vector<uint8_t>& dst) {
+static void yuyv_to_bgr24(const uint8_t* src, int width, int height, int stride, std::vector<uint8_t>& dst) {
     dst.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u);
     auto clamp = [](int v) -> uint8_t {
         if (v < 0) return 0;
         if (v > 255) return 255;
         return static_cast<uint8_t>(v);
     };
+    const int row_stride = stride > 0 ? stride : width * 2;
     for (int y = 0; y < height; ++y) {
-        const uint8_t* row = src + static_cast<size_t>(y) * static_cast<size_t>(width) * 2u;
+        const uint8_t* row = src + static_cast<size_t>(y) * static_cast<size_t>(row_stride);
         uint8_t*       out = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3u;
         for (int x = 0; x < width; x += 2) {
             const uint8_t* p  = row + static_cast<size_t>(x) * 2u;
@@ -203,6 +204,16 @@ static bool negotiate_format(int fd, uint32_t pixfmt, int req_w, int req_h,
     out_h  = static_cast<int>(fmt.fmt.pix.height);
     out_fmt = fmt.fmt.pix.pixelformat;
     return out_w > 0 && out_h > 0;
+}
+
+static int negotiated_stride(int fd, uint32_t pixfmt, int width) {
+    struct v4l2_format fmt{};
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0)
+        return pixfmt == V4L2_PIX_FMT_YUYV ? width * 2 : 0;
+    if (fmt.fmt.pix.bytesperline > 0)
+        return static_cast<int>(fmt.fmt.pix.bytesperline);
+    return pixfmt == V4L2_PIX_FMT_YUYV ? width * 2 : 0;
 }
 
 static bool pick_format_and_size(int fd, int req_w, int req_h,
@@ -355,6 +366,11 @@ bool load_frame(const std::string& /*path*/, VideoFrame& /*out*/, std::string& e
     return false;
 }
 
+bool load_frame_bytes(const std::uint8_t* /*data*/, std::size_t /*size*/, VideoFrame& /*out*/, std::string& err) {
+    err = "load_frame_bytes: not implemented on linux yet";
+    return false;
+}
+
 // ── enumerate_capture_devices ───────────────────────────────────────────────
 
 std::vector<DeviceInfo> enumerate_capture_devices() {
@@ -460,6 +476,7 @@ struct VideoInput::Impl {
     std::atomic<int>      actual_w{ 0 };
     std::atomic<int>      actual_h{ 0 };
     uint32_t              pixfmt = 0;
+    int                   bytesperline = 0;
 
     void stream_off() {
         if (fd < 0) return;
@@ -504,7 +521,8 @@ struct VideoInput::Impl {
                 break;
             }
 
-            if (buf.index < buffers.size() && buffers[buf.index].start && buf.bytesused > 0) {
+            if (buf.index < buffers.size() && buffers[buf.index].start && buf.bytesused > 0
+                && buf.bytesused <= buffers[buf.index].len) {
                 const uint8_t* p = static_cast<const uint8_t*>(buffers[buf.index].start);
                 auto           ts =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -524,7 +542,14 @@ struct VideoInput::Impl {
                         continue;
                     }
                 } else if (pixfmt == V4L2_PIX_FMT_YUYV) {
-                    yuyv_to_bgr24(p, vf.width, vf.height, bgr_scratch);
+                    const int stride = bytesperline > 0 ? bytesperline : vf.width * 2;
+                    if (vf.width <= 0 || vf.height <= 0 || (vf.width & 1)
+                        || buf.bytesused < static_cast<uint32_t>(stride * vf.height)
+                        || buffers[buf.index].len < static_cast<size_t>(stride * vf.height)) {
+                        xioctl(fd, VIDIOC_QBUF, &buf);
+                        continue;
+                    }
+                    yuyv_to_bgr24(p, vf.width, vf.height, stride, bgr_scratch);
                     vf.format = PixelFormat::BGR24;
                     vf.stride = vf.width * 3;
                     vf.data   = bgr_scratch;
@@ -607,6 +632,7 @@ void VideoInput::start(const std::string& device_name, int width, int height, in
 
     m_->fd          = fd;
     m_->pixfmt      = pix;
+    m_->bytesperline = negotiated_stride(fd, pix, w);
     m_->device_label = std::move(card);
     m_->actual_w.store(w);
     m_->actual_h.store(h);
@@ -659,11 +685,13 @@ VideoFrame capture_still(const std::string& device_name,
         const auto start   = std::chrono::steady_clock::now();
         while (!got) {
             if (cancel_fn && cancel_fn()) {
+                lk.unlock();
                 vin.stop();
                 throw std::runtime_error("video: capture cancelled");
             }
             const auto elapsed = std::chrono::steady_clock::now() - start;
             if (elapsed >= timeout) {
+                lk.unlock();
                 vin.stop();
                 throw std::runtime_error("video: timeout waiting for first frame");
             }
