@@ -1,9 +1,13 @@
 #if defined(_WIN32) && defined(FEATURE_VIDEO) && FEATURE_VIDEO
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "pm/video/screen.hpp"
 #include "pm/video/frame_source.hpp"
 #include "pm/video/win_dpi.hpp"
 #include "pm/video/window_bounds.hpp"
+#include "wgc_frame_source.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -143,6 +147,24 @@ static BOOL CALLBACK enum_monitors_cb(HMONITOR hmon, HDC, LPRECT, LPARAM lp)
     info.w          = mi.rcMonitor.right  - mi.rcMonitor.left;
     info.h          = mi.rcMonitor.bottom - mi.rcMonitor.top;
     info.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (::EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
+        info.refresh_hz = static_cast<int>(dm.dmDisplayFrequency);
+    UINT dpi_x = 96, dpi_y = 96;
+    using GetDpiForMonitorFn = HRESULT (WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const auto get_dpi = []() -> GetDpiForMonitorFn {
+        HMODULE shcore = ::GetModuleHandleW(L"shcore.dll");
+        if (!shcore)
+            shcore = ::LoadLibraryW(L"shcore.dll");
+        if (!shcore)
+            return nullptr;
+        return reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(shcore, "GetDpiForMonitor"));
+    }();
+    if (get_dpi && SUCCEEDED(get_dpi(hmon, 0, &dpi_x, &dpi_y))) {
+        info.dpi_x = static_cast<int>(dpi_x);
+        info.dpi_y = static_cast<int>(dpi_y);
+    }
     reinterpret_cast<MonitorCtx*>(lp)->list.push_back(std::move(info));
     return TRUE;
 }
@@ -303,7 +325,8 @@ bool parse_screen_spec(const std::string& spec, ScreenSpec& out) noexcept
     }
     auto is_known_key = [](const std::string& key) noexcept {
         return key == "wintitle" || key == "title" || key == "hwnd" ||
-               key == "rect" || key == "rrect" || key == "layer" || key == "include";
+               key == "rect" || key == "rrect" || key == "layer" || key == "include" ||
+               key == "cursor";
     };
     auto apply_tag = [&out](const std::string& key, const std::string& val) {
         auto lower = [](std::string s) {
@@ -318,6 +341,9 @@ bool parse_screen_spec(const std::string& spec, ScreenSpec& out) noexcept
                 out.layer = ScreenSpec::CaptureLayer::Desktop;
             else if (v == "monitor" || v == "screen" || v == "apps" || v == "windows")
                 out.layer = ScreenSpec::CaptureLayer::Monitor;
+        } else if (key == "cursor") {
+            const std::string v = lower(val);
+            out.include_cursor = !(v == "0" || v == "false" || v == "off" || v == "no");
         } else if (key == "hwnd") {
             try { out.hwnd = std::stoull(val); } catch (...) {}
         } else if (key == "rect") {
@@ -501,7 +527,8 @@ static bool gdi_capture_rect(const RECT& rect, VideoFrame& out, bool include_lay
     if (ok && include_cursor)
         draw_cursor_if_inside(mem_dc, rect);
 
-    BOOL copied = ok;
+    // A selected DIB is about to be read through its raw bits.
+    BOOL copied = ok && ::GdiFlush();
     if (copied && (W <= 0 || H <= 0 || W > (std::numeric_limits<int>::max() / 4)))
         copied = FALSE;
     if (copied) {
@@ -515,13 +542,13 @@ static bool gdi_capture_rect(const RECT& rect, VideoFrame& out, bool include_lay
         out.timestamp_ms = static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
-        out.data.resize(static_cast<size_t>(stride24 * H));
+        out.data.resize(static_cast<size_t>(stride24) * static_cast<size_t>(H));
         const auto* src = reinterpret_cast<const uint8_t*>(bits);
         uint8_t* dst    = out.data.data();
         for (int row = 0; row < H; ++row) {
             for (int col = 0; col < W; ++col) {
-                const uint8_t* s = src + row * stride32 + col * 4;
-                uint8_t*       d = dst + row * stride24 + col * 3;
+                const uint8_t* s = src + static_cast<size_t>(row) * stride32 + col * 4;
+                uint8_t*       d = dst + static_cast<size_t>(row) * stride24 + col * 3;
                 d[0] = s[0]; d[1] = s[1]; d[2] = s[2];  // BGR
             }
         }
@@ -801,7 +828,9 @@ RECT resolve_screen_rect(const ScreenSpec& spec) noexcept
     //    sub-rect (rrect=). Resolved against the *live* window rect.
     if (spec.hwnd != 0 || !spec.wintitle_glob.empty()) {
         HWND hwnd = resolve_screen_window(spec);
-        if (hwnd && !screen_spec_promotes_desktop_hwnd(spec, hwnd)) {
+        if (!hwnd)
+            return {};
+        if (!screen_spec_promotes_desktop_hwnd(spec, hwnd)) {
             RECT wr{};
             if (media::win::visible_window_bounds(hwnd, wr)) {
                 if (spec.has_rrect) {
@@ -813,8 +842,9 @@ RECT resolve_screen_rect(const ScreenSpec& spec) noexcept
                 }
                 return rect;
             }
+            return {}; // No valid window bounds. Never substitute a monitor.
         }
-        // desktop-shell hwnd (or missing window) → monitor so apps are included
+        // Explicit desktop-shell promotion retains the monitor behavior.
     }
 
     // 3) Whole monitor (by index / screen:current, clamped).
@@ -835,14 +865,23 @@ struct ScreenSource::Impl {
     ScreenSpec            spec;
     std::atomic<bool>     running{false};
     std::thread           thread;
+    mutable std::mutex    desc_mu;
     std::string           desc;
+
+    void describe(std::string text) {
+        std::lock_guard<std::mutex> guard(desc_mu);
+        desc = std::move(text);
+    }
 
     void run(int target_w, int target_h, int fps, Callback cb)
     {
         ThreadDpiPerMonitorScope dpi_scope;  // native-resolution capture on HiDPI
         (void)target_w; (void)target_h;  // screen capture uses native resolution
 
-        const int    frame_ms = (fps > 0) ? (1000 / fps) : 100;
+        using Clock = std::chrono::steady_clock;
+        const auto period = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(1.0 / std::clamp(fps, 1, 1000)));
+        auto next = Clock::now();
         HWND         hwnd     = nullptr;
         RECT         capture_rect{};
         bool         rect_valid = false;
@@ -857,26 +896,22 @@ struct ScreenSource::Impl {
             std::ostringstream s;
             s << "screen:" << spec.monitor_idx << ":rect=" << spec.rect_w << "x" << spec.rect_h
               << " @ (" << spec.rect_l << "," << spec.rect_t << ") " << fps << " fps";
-            desc = s.str();
+            describe(s.str());
         }
 
-        // ── Explicit HWND capture (hwnd=N) — tracks that window's rect ─────────
-        if (!rect_valid && spec.hwnd != 0)
-            hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(spec.hwnd));
-        if (hwnd && !::IsWindow(hwnd))
-            hwnd = nullptr;
-        if (hwnd && screen_spec_promotes_desktop_hwnd(spec, hwnd))
-            hwnd = nullptr;
-
-        // ── Resolve capture target by title glob ──────────────────────────────
-        if (!rect_valid && !hwnd && !spec.wintitle_glob.empty()) {
-            hwnd = resolve_hwnd(spec.wintitle_glob);
-            if (!hwnd) {
-                // Not found on start — will retry each frame.
+        // A missing requested window is a pending selection, never a request
+        // for its entire monitor. Only an actual desktop shell may promote.
+        bool track_window = !spec.has_rect &&
+            (spec.hwnd != 0 || !spec.wintitle_glob.empty());
+        if (track_window) {
+            hwnd = resolve_screen_window(spec);
+            if (hwnd && screen_spec_promotes_desktop_hwnd(spec, hwnd)) {
+                track_window = false;
+                hwnd = nullptr;
             }
         }
 
-        if (!rect_valid && !hwnd) {
+        if (!rect_valid && !track_window) {
             // Full monitor/desktop capture.
             // Collect monitors, pick by index (screen:current → originating HWND).
             const auto monitors = ScreenSource::enumerate_monitors();
@@ -892,30 +927,37 @@ struct ScreenSource::Impl {
                     s << "screen:" << idx;
                 s << " " << m.w << "x" << m.h
                   << " @ " << fps << " fps  [" << m.name << "]";
-                desc = s.str();
+                describe(s.str());
             } else {
                 // Fallback: full virtual desktop.
-                capture_rect  = { 0, 0, ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                                         ::GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+                const int left = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+                const int top = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+                capture_rect = {left, top, left + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                                top + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
                 rect_valid    = true;
-                desc = "screen:0 (virtual desktop) @ " + std::to_string(fps) + " fps";
+                describe("screen:0 (virtual desktop) @ " + std::to_string(fps) + " fps");
             }
         }
 
+        HWND described = nullptr;
         while (running) {
-            const auto t0 = std::chrono::steady_clock::now();
-
             // If tracking a window (by glob or explicit hwnd=): refresh its rect
             // each frame (handles moves/resizes). Fixed rect= skips this. A
             // window-relative rrect= (sub-region that follows the window) also
             // tracks here.
-            if (!spec.has_rect && (!spec.wintitle_glob.empty() || spec.hwnd != 0)) {
-                if (!hwnd && !spec.wintitle_glob.empty()) hwnd = resolve_hwnd(spec.wintitle_glob);
-                if (hwnd && screen_spec_promotes_desktop_hwnd(spec, hwnd))
+            if (track_window) {
+                rect_valid = false;
+                if (hwnd && !::IsWindow(hwnd))
                     hwnd = nullptr;
-                if (hwnd) {
+                // A title selector can follow a replacement window. An explicit
+                // invalid handle remains unavailable until the caller reselects.
+                if (!hwnd && !spec.hwnd)
+                    hwnd = resolve_screen_window(spec);
+                if (hwnd && !::IsIconic(hwnd) && ::IsWindowVisible(hwnd) &&
+                    !screen_spec_promotes_desktop_hwnd(spec, hwnd)) {
                     RECT wr{};
-                    if (media::win::visible_window_bounds(hwnd, wr) && wr.right > wr.left) {
+                    if (media::win::visible_window_bounds(hwnd, wr) &&
+                        wr.right > wr.left && wr.bottom > wr.top) {
                         if (spec.has_rrect) {
                             // Sub-rect anchored to the live window top-left.
                             capture_rect = { wr.left + spec.rr_l, wr.top + spec.rr_t,
@@ -925,7 +967,8 @@ struct ScreenSource::Impl {
                             capture_rect = wr;
                         }
                         rect_valid   = true;
-                        if (desc.empty()) {
+                        if (described != hwnd) {
+                            described = hwnd;
                             wchar_t buf[256] = {};
                             ::GetWindowTextW(hwnd, buf, 256);
                             std::ostringstream s;
@@ -939,14 +982,14 @@ struct ScreenSource::Impl {
                               << " " << (capture_rect.right-capture_rect.left)
                               << "x" << (capture_rect.bottom-capture_rect.top)
                               << " @ " << fps << " fps";
-                            desc = s.str();
+                            describe(s.str());
                         }
-                    } else {
-                        hwnd = nullptr;  // window closed — retry next frame
+                    } else if (!spec.hwnd) {
+                        hwnd = nullptr;
                     }
-                    if (!hwnd && !spec.wintitle_glob.empty())
-                        hwnd = resolve_hwnd(spec.wintitle_glob);
                 }
+                if (!rect_valid)
+                    described = nullptr;
             }
 
             if (rect_valid) {
@@ -955,12 +998,10 @@ struct ScreenSource::Impl {
                     cb(frame);
             }
 
-            // Sleep remainder of frame budget.
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            const long sleep_ms = frame_ms - static_cast<long>(elapsed_ms);
-            if (sleep_ms > 0)
-                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            next += period;
+            const auto now = Clock::now();
+            if (next < now) next = now;
+            std::this_thread::sleep_until(next);
         }
     }
 };
@@ -999,7 +1040,10 @@ void ScreenSource::stop() noexcept
 
 bool ScreenSource::is_running() const noexcept { return impl_->running; }
 
-std::string ScreenSource::description() const { return impl_->desc; }
+std::string ScreenSource::description() const {
+    std::lock_guard<std::mutex> guard(impl_->desc_mu);
+    return impl_->desc;
+}
 
 // ── WebcamSource ──────────────────────────────────────────────────────────────
 
@@ -1101,7 +1145,7 @@ VideoFrame capture_still_screen(const std::string& input_spec, std::string& err,
         && printwindow_capture_hwnd(window_hwnd, spec, out))
         return out;
 
-    if (!gdi_capture_rect(capture_rect, out, include_layered, true)) {
+    if (!gdi_capture_rect(capture_rect, out, include_layered, spec.include_cursor)) {
         err = window_hwnd ? "window capture failed (PrintWindow + BitBlt)"
                           : "GDI BitBlt failed";
         out.width = 0;
@@ -1121,7 +1165,7 @@ FrameSourcePtr make_frame_source(const std::string& input_spec)
 {
     ScreenSpec ss;
     if (parse_screen_spec(input_spec, ss))
-        return std::make_unique<ScreenSource>(std::move(ss));
+        return make_screen_frame_source(input_spec, std::move(ss));
     return std::make_unique<WebcamSource>(input_spec);
 }
 

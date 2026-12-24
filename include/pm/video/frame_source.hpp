@@ -8,7 +8,8 @@
 //
 // Current implementations:
 //   WebcamSource  — wraps VideoInput (physical webcam, Media Foundation / V4L2 / AVFoundation)
-//   ScreenSource  — GDI BitBlt / WGC screen/window capture (Win32 only)
+//   ScreenSource  — GDI BitBlt fallback for screen/window capture (Win32 only)
+//   make_frame_source("screen:…") prefers WGC, then ScreenSource
 //
 // Future sinks (Sunshine-inspired):
 //   DetectSink    — YOLO inference → NDJSON

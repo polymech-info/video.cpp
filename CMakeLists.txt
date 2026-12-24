@@ -39,6 +39,7 @@ set(PM_VIDEO_SOURCES
   src/filters/image_ops.cpp
   src/vcam/convert.cpp
   src/streaming/session.cpp
+  src/streaming/stream_session.cpp
   src/detect/commons.cpp)
 
 # hooks.cpp and captions.cpp are the process tables. The host compiles them once.
@@ -67,6 +68,8 @@ if(WIN32)
   if(PM_VIDEO_RECORD_ENGINES)
     list(APPEND PM_VIDEO_SOURCES
       src/screen.cpp
+      src/wgc_frame_source.cpp
+      src/streaming/stream_session_win.cpp
       src/frame_pump_win.cpp
       src/encoder.cpp
       src/mf_audio_mux.cpp
@@ -103,6 +106,16 @@ endif()
 add_library(pm-video-lib STATIC ${PM_VIDEO_SOURCES})
 add_library(pm::video ALIAS pm-video-lib)
 target_include_directories(pm-video-lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(pm-video-lib PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/streaming")
+if(WIN32 AND PM_VIDEO_RECORD_ENGINES)
+  set(_PM_VIDEO_ROBMIKH
+    "${PM_VIDEO_TANIT_ROOT}/src/session/recorder/vendor/robmikh.common.0.0.23-beta/include")
+  if(EXISTS "${_PM_VIDEO_ROBMIKH}/robmikh.common/capture.desktop.interop.h")
+    target_include_directories(pm-video-lib PRIVATE "${_PM_VIDEO_ROBMIKH}")
+  endif()
+endif()
 target_compile_features(pm-video-lib PUBLIC cxx_std_20)
 target_compile_definitions(pm-video-lib PRIVATE FEATURE_VIDEO=1)
 if(PM_VIDEO_RECORD_ENGINES)

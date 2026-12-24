@@ -3,15 +3,8 @@
 // screen_input.hpp — Win32 screen / window capture as a VideoFrame source.
 //
 // Implements IFrameSource for display/window capture.
-// Backend: GDI BitBlt for monitor/rect capture; PrintWindow(PW_RENDERFULLCONTENT)
-// for hwnd=/wintitle= targets (with rrect= crop), BitBlt fallback if that fails.
-//
-// Upgrade path (noted for later):
-//   - DXGI Desktop Duplication (D3D11) — GPU-accelerated, no DWM round-trip,
-//     lower latency, supports HDR. Best for full-monitor capture.
-//   - Windows.Graphics.Capture (WGC) — per-window capture with DWM awareness,
-//     available Windows 10 1803+. Best for app-window scenarios (app_use.cpp).
-//   Both would be drop-in replacements for the GDI backend once added.
+// Live frames prefer Windows.Graphics.Capture, then GDI BitBlt / PrintWindow.
+// Fixed rect= specs stay on GDI. Still images stay on capture_still_screen.
 //
 // Input spec format (parsed by make_frame_source / ScreenInput::parse_spec):
 //
@@ -29,6 +22,7 @@
 //                                   → same, resolving the window by title glob
 //   screen:0:layer=monitor          → display composition (open apps included)
 //   screen:0:hwnd=…:layer=desktop   → wallpaper only (PrintWindow of Progman/WorkerW)
+//   screen:0:cursor=0               → omit the mouse cursor from capture
 //   screen:0:pid=1234               → future: capture by process ID
 //
 // hwnd= / rect= / rrect= are produced by `assistant pick`:
@@ -70,7 +64,7 @@ struct ScreenSpec {
     int           rect_l = 0, rect_t = 0, rect_w = 0, rect_h = 0; ///< rect= region (absolute)
     bool          has_rrect = false;    ///< true when a window-relative rrect= was given
     int           rr_l = 0, rr_t = 0, rr_w = 0, rr_h = 0; ///< rrect= offset from window TL
-    bool          include_cursor = true; ///< draw mouse cursor into GDI capture
+    bool          include_cursor = true; ///< draw mouse cursor into capture
     /// How a desktop-shell HWND (Progman/WorkerW) should be captured.
     /// Auto promotes wallpaper HWNDs to the monitor (open apps included).
     /// Monitor = display composition. Desktop = PrintWindow of the shell (wallpaper).
@@ -149,12 +143,15 @@ public:
     };
     static std::vector<WindowInfo> enumerate_windows();
 
-    /// List physical display monitors: [{index, name, x,y,w,h, is_primary}].
+    /// List physical display monitors: [{index, name, x,y,w,h, is_primary, refresh, dpi}].
     struct MonitorInfo {
         int         index      = 0;
         std::string name;           ///< e.g. "\\\\.\\DISPLAY1"
         int         x = 0, y = 0, w = 0, h = 0;
         bool        is_primary = false;
+        int         refresh_hz = 0;
+        int         dpi_x = 96;
+        int         dpi_y = 96;
     };
     static std::vector<MonitorInfo> enumerate_monitors();
 
