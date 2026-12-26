@@ -1,5 +1,6 @@
 #include "pm/video/stream_session.hpp"
 
+#include "pm/video/control_coords.hpp"
 #include "stream_session_target.hpp"
 
 #include "pm/video/capture.hpp"
@@ -556,12 +557,15 @@ bool StreamSession::map_point(double nx, double ny, int& x, int& y)
     std::string target_desc;
     {
         std::lock_guard<std::mutex> lk(impl_->target_mu);
-        if (!impl_->target.has_rect || impl_->target.w <= 0 || impl_->target.h <= 0)
+        if (!impl_->target.has_rect)
             return false;
-        nx = std::clamp(nx, 0.0, 1.0);
-        ny = std::clamp(ny, 0.0, 1.0);
-        x = impl_->target.l + static_cast<int>(std::llround(nx * static_cast<double>(impl_->target.w - 1)));
-        y = impl_->target.t + static_cast<int>(std::llround(ny * static_cast<double>(impl_->target.h - 1)));
+        const auto mapped = map_normalized_point(
+            ControlRect{impl_->target.l, impl_->target.t, impl_->target.w, impl_->target.h},
+            nx, ny);
+        if (!mapped)
+            return false;
+        x = mapped->x;
+        y = mapped->y;
         std::ostringstream oss;
         oss << "target.ok=1 rect=" << impl_->target.l << "," << impl_->target.t
             << "," << impl_->target.w << "x" << impl_->target.h
