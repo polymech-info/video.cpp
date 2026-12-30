@@ -15,6 +15,9 @@ struct StreamJpeg {
     std::vector<unsigned char> bytes;
     int width = 0;
     int height = 0;
+    int source_width = 0;
+    int source_height = 0;
+    int scale_rung = 0;
     long long callback_us = 0;
     long long encode_us = 0;
     long long sequence = 0;
@@ -28,6 +31,8 @@ struct StreamSessionConfig {
     bool        include_cursor = true;
     int         bitrate_kbps = 8000;
     std::string encoder = "auto";
+    bool        adaptive_scale = true;
+    int         scale_rung = -1; // -1 = auto
 };
 
 struct StreamCaptureUpdate {
@@ -37,6 +42,14 @@ struct StreamCaptureUpdate {
     std::optional<int>         mjpeg_quality;
     std::optional<bool>        include_cursor;
     std::optional<std::string> encoder;
+    std::optional<bool>        adaptive_scale;
+    std::optional<int>         scale_rung;
+};
+
+struct StreamViewerDelivery {
+    std::size_t bytes = 0;
+    long long   write_us = 0;
+    long long   skipped_frames = 0;
 };
 
 struct StreamStartResult {
@@ -84,6 +97,8 @@ public:
     bool refresh_target();
 
     void note_control(nlohmann::json body);
+    void note_viewer_delivery(const StreamViewerDelivery& sample);
+    void set_viewer_count(int count);
     long long push_signal(nlohmann::json stored);
     nlohmann::json wait_signals(long long since, int wait_ms);
 

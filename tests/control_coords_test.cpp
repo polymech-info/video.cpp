@@ -304,6 +304,37 @@ void test_live_desktop_fixture()
     pump_messages(80);
     run_click_check(0.5, 0.5, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, WM_LBUTTONDOWN);
 
+    // 4. Downsample to rung 2 on a 640x480 window: JPEG shrinks, capture rect
+    //    and control mapping stay on the full live hwnd rect, and a quality-only
+    //    update skips capture restart.
+    CHECK(::SetWindowPos(hwnd, HWND_TOPMOST, 220, 160, 640, 480, SWP_SHOWWINDOW) != FALSE);
+    pump_messages(120);
+    const auto before_scale = session.wait_frame(0, 1000);
+    StreamCaptureUpdate scale_upd;
+    scale_upd.adaptive_scale = false;
+    scale_upd.scale_rung = 2;
+    const auto scaled_res = session.start(scale_upd);
+    CHECK(scaled_res.ok && !scaled_res.switched);
+    // Force a repaint so WGC emits a fresh frame after the live rung update.
+    ::InvalidateRect(hwnd, nullptr, TRUE);
+    ::UpdateWindow(hwnd);
+    pump_messages(120);
+    const auto after_scale = session.wait_frame(before_scale.frame_count, 1500);
+    CHECK(after_scale.jpeg != nullptr && after_scale.frame_count > before_scale.frame_count);
+    if (after_scale.jpeg) {
+        CHECK(after_scale.jpeg->scale_rung == 2);
+        CHECK(after_scale.jpeg->source_width >= 600);
+        CHECK(after_scale.jpeg->width < after_scale.jpeg->source_width);
+        CHECK(after_scale.jpeg->height < after_scale.jpeg->source_height);
+    }
+    run_click_check(0.5, 0.5, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, WM_LBUTTONDOWN);
+    run_click_check(0.9, 0.1, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, WM_LBUTTONDOWN);
+
+    StreamCaptureUpdate qual_upd;
+    qual_upd.mjpeg_quality = 55;
+    const auto qual_res = session.start(qual_upd);
+    CHECK(qual_res.ok && !qual_res.switched);
+
     session.stop();
 }
 #endif

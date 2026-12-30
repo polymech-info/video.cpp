@@ -39,6 +39,7 @@ set(PM_VIDEO_SOURCES
   src/filters/image_ops.cpp
   src/vcam/convert.cpp
   src/streaming/session.cpp
+  src/streaming/stream_scale.cpp
   src/streaming/stream_session.cpp
   src/detect/commons.cpp)
 
@@ -224,6 +225,20 @@ if(WIN32 AND PM_VIDEO_RECORD_ENGINES)
     target_compile_options(pm-video-control-test PRIVATE /W3 /utf-8 /EHsc)
   else()
     target_compile_options(pm-video-control-test PRIVATE -Wall -Wextra)
+  endif()
+
+  set(_pm_video_scale_test_srcs tests/stream_scale_test.cpp)
+  if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    list(APPEND _pm_video_scale_test_srcs src/hooks.cpp)
+  endif()
+  add_executable(pm-video-stream-scale-test EXCLUDE_FROM_ALL ${_pm_video_scale_test_srcs})
+  target_link_libraries(pm-video-stream-scale-test PRIVATE pm-video-lib)
+  target_compile_features(pm-video-stream-scale-test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_definitions(pm-video-stream-scale-test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    target_compile_options(pm-video-stream-scale-test PRIVATE /W3 /utf-8 /EHsc)
+  else()
+    target_compile_options(pm-video-stream-scale-test PRIVATE -Wall -Wextra)
   endif()
 endif()
 
