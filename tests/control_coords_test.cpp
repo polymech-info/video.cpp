@@ -1,5 +1,6 @@
 #include "pm/video/control_coords.hpp"
 #include "pm/video/stream_session.hpp"
+#include "pm/video/tap_snap.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -108,6 +109,156 @@ void test_pure_mapping()
                 CHECK(win_abs_to_pixel(abs.y, dual.top, dual.height) == py);
             }
         }
+    }
+}
+
+void test_tap_snap()
+{
+    using namespace pm::video;
+
+    // Role classification.
+    CHECK(classify_uia_role("Edit", false, false, false, false, true, true, true) == TapTargetKind::Editable);
+    CHECK(classify_uia_role("Document", false, false, false, false, false, true, true) == TapTargetKind::Editable);
+    CHECK(classify_uia_role("Button", true, false, false, false, false, false, true) == TapTargetKind::Clickable);
+    CHECK(classify_uia_role("TabItem", false, false, true, false, false, false, true) == TapTargetKind::Clickable);
+    CHECK(classify_uia_role("Pane", false, false, false, false, false, false, false) == TapTargetKind::Container);
+    CHECK(classify_uia_role("Custom", true, false, false, false, false, false, false) == TapTargetKind::Clickable);
+
+    // 1. Direct hit on Edit never snaps away to a nearby Button.
+    {
+        const TapSnapCandidate edit{
+            .rect = {100, 100, 300, 130},
+            .kind = TapTargetKind::Editable,
+            .enabled = true,
+            .role = "Edit",
+            .label = "Search",
+        };
+        const TapSnapCandidate btn{
+            .rect = {304, 100, 350, 130},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Go",
+        };
+        const auto d = choose_tap_snap(ControlPoint{298, 115}, edit, {btn});
+        CHECK(!d.snapped);
+        CHECK(d.reason == "direct_editable");
+        CHECK(d.point.x == 298 && d.point.y == 115);
+    }
+
+    // 2. Direct hit cleanly inside Button stays put; outer 1px border nudges to ClickablePoint.
+    {
+        const TapSnapCandidate btn{
+            .rect = {500, 10, 540, 40},
+            .clickable_point = ControlPoint{521, 25},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Close",
+        };
+        const auto inside = choose_tap_snap(ControlPoint{520, 24}, btn, {});
+        CHECK(!inside.snapped);
+        CHECK(inside.reason == "direct_clickable");
+        CHECK(inside.label == "Close");
+
+        const auto edge = choose_tap_snap(ControlPoint{500, 11}, btn, {});
+        CHECK(edge.snapped);
+        CHECK(edge.reason == "edge_nudged");
+        CHECK(edge.point.x == 521 && edge.point.y == 25);
+    }
+
+    // 3. Container miss snaps to nearest enabled clickable control, ignoring disabled/offscreen/huge panes.
+    {
+        const TapSnapCandidate pane{
+            .rect = {0, 0, 800, 600},
+            .kind = TapTargetKind::Container,
+            .enabled = true,
+            .role = "Pane",
+        };
+        const TapSnapCandidate disabled_btn{
+            .rect = {105, 100, 135, 128},
+            .kind = TapTargetKind::Clickable,
+            .enabled = false,
+            .role = "Button",
+            .label = "Disabled",
+        };
+        const TapSnapCandidate huge_backdrop{
+            .rect = {0, 0, 800, 600},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Backdrop",
+        };
+        const TapSnapCandidate close_btn{
+            .rect = {112, 100, 144, 128},
+            .clickable_point = ControlPoint{128, 114},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Close",
+        };
+        // Duplicate candidate (as from ring probes) must not trigger ambiguity!
+        const auto d = choose_tap_snap(
+            ControlPoint{100, 114},
+            pane,
+            {disabled_btn, huge_backdrop, close_btn, close_btn},
+            TapSnapPolicy{.radius_px = 24});
+        CHECK(d.snapped);
+        CHECK(d.reason == "snapped_nearby");
+        CHECK(d.point.x == 128 && d.point.y == 114);
+        CHECK(d.label == "Close");
+    }
+
+    // 4. Nearly equidistant gap between two distinct buttons refuses to guess.
+    {
+        const TapSnapCandidate save_btn{
+            .rect = {100, 100, 140, 130},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Save",
+        };
+        const TapSnapCandidate del_btn{
+            .rect = {160, 100, 200, 130},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Delete",
+        };
+        const auto d = choose_tap_snap(ControlPoint{150, 115}, std::nullopt, {save_btn, del_btn});
+        CHECK(!d.snapped);
+        CHECK(d.reason == "ambiguous");
+        CHECK(d.point.x == 150 && d.point.y == 115);
+    }
+
+    // 5. Out-of-radius miss stays raw.
+    {
+        const TapSnapCandidate far_btn{
+            .rect = {300, 300, 340, 330},
+            .kind = TapTargetKind::Clickable,
+            .enabled = true,
+            .role = "Button",
+            .label = "Far",
+        };
+        const auto d = choose_tap_snap(ControlPoint{100, 100}, std::nullopt, {far_btn});
+        CHECK(!d.snapped);
+        CHECK(d.reason == "none");
+    }
+
+    // 6. Zoom-scaled snap radius + target normalization helpers.
+    {
+        const ControlRect target{100, 200, 1920, 1080};
+        CHECK(compute_snap_radius_px(0.02, target) == 38);
+        CHECK(compute_snap_radius_px(0.001, target) == 8);
+        CHECK(compute_snap_radius_px(0.5, target) == 48);
+        CHECK(compute_snap_radius_px(0.0, target) == 0);
+
+        const auto np = normalize_point_in_target(ControlPoint{100, 200}, target);
+        CHECK(np && np->nx == 0.0 && np->ny == 0.0);
+
+        const auto nr = normalize_rect_in_target(TapRect{196, 308, 388, 416}, target);
+        CHECK(nr && std::abs(nr->nl - 0.05) < 1e-6 && std::abs(nr->nt - 0.10) < 1e-6);
+        CHECK(nr && std::abs(nr->nr - 0.15) < 1e-6 && std::abs(nr->nb - 0.20) < 1e-6);
     }
 }
 
@@ -350,6 +501,7 @@ int main(int argc, char** argv)
     }
 
     test_pure_mapping();
+    test_tap_snap();
 #if defined(_WIN32)
     if (run_live)
         test_live_desktop_fixture();

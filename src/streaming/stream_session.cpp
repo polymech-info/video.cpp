@@ -834,6 +834,15 @@ bool StreamSession::map_point(double nx, double ny, int& x, int& y)
     return true;
 }
 
+std::optional<ControlRect> StreamSession::target_rect() const
+{
+    impl_->refresh_target_locked();
+    std::lock_guard<std::mutex> lk(impl_->target_mu);
+    if (!impl_->target.has_rect)
+        return std::nullopt;
+    return ControlRect{impl_->target.l, impl_->target.t, impl_->target.w, impl_->target.h};
+}
+
 std::uintptr_t StreamSession::target_hwnd() const
 {
     impl_->refresh_target_locked();

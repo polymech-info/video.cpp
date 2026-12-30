@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pm/video/control_coords.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -93,6 +95,7 @@ public:
     nlohmann::json signaling_json(const std::string& signal_path) const;
 
     bool map_point(double nx, double ny, int& x, int& y);
+    std::optional<ControlRect> target_rect() const;
     std::uintptr_t target_hwnd() const;
     bool refresh_target();
 
